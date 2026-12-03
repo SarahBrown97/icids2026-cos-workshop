@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Log viewer: Coming Out Simulator 2014 (ICIDS 2026 workshop)</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { --ink:#1d1d1f; --muted:#666; --line:#ddd; --accent:#2b6cb0; --bg:#fff; --tint:#f4f6f9; }
+  body { font: 14px/1.45 Arial, Helvetica, sans-serif; color: var(--ink); background: var(--bg); margin: 0; }
+  header { padding: 18px 28px 10px; border-bottom: 1px solid var(--line); }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  h2 { font-size: 16px; margin: 26px 0 8px; }
+  main { padding: 6px 28px 40px; max-width: 1200px; }
+  .muted { color: var(--muted); }
+  table { border-collapse: collapse; width: 100%; margin: 6px 0 4px; }
+  th, td { border-bottom: 1px solid var(--line); padding: 5px 8px; text-align: left; vertical-align: top; }
+  th { background: var(--tint); font-weight: bold; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .diff td { background: #fff7e6; }
+  .bar { display: inline-block; height: 10px; background: var(--accent); vertical-align: middle; }
+  .drop { border: 2px dashed #aab; border-radius: 8px; padding: 14px; margin: 14px 0; background: var(--tint); }
+  button { font-size: 14px; padding: 5px 12px; cursor: pointer; }
+  .small { font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Log viewer · Coming Out Simulator 2014</h1>
+  <div class="muted">Load one or more JSON files exported with the <b>Export log</b> button. Everything stays in this browser.</div>
+</header>
+<main>
+  <div class="drop">
+    <input type="file" id="files" accept=".json" multiple>
+    <button id="useLocal" title="Read logs stored in this browser by the game">Use logs stored in this browser</button>
+    <button id="csv" disabled>Download summary CSV</button>
+  </div>
+  <div id="out"><p class="muted">No logs loaded yet.</p></div>
+</main>
+<script>
+(function () {
+  var sessions = [];
+  var KEY_VARS = ["coming_out_readiness", "relationship", "lying_about_relationship", "studying_subject",
+    "lying_about_studying", "crying", "what_are_you", "promise_silence", "grounded", "tried_talking_about_it",
+    "father_oblivious", "punched", "told_jack", "blame", "breaking_up_soon"];
+
+  function esc(s) { return String(s == null ? "" : s).replace(/[&<>"]/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]; }); }
+  function sec(ms) { return (ms / 1000).toFixed(1); }
+  function mmss(ms) { var s = Math.round(ms / 1000); return Math.floor(s / 60) + ":" + ("0" + (s % 60)).slice(-2); }
+  function median(a) { if (!a.length) return null; var b = a.slice().sort(function (x, y) { return x - y; }); var m = b.length >> 1; return b.length % 2 ? b[m] : (b[m - 1] + b[m]) / 2; }
+
+  function dinnerOutcome(fs) {
+    if (!fs || fs.father_oblivious === undefined) return "not reached";
+    if (fs.father_oblivious) return "calm dinner (Dad oblivious)";
+    return fs.punched ? "Dad punches Nicky" : "argument, Dad storms off";
+  }
+
+  function summarise(s) {
+    var ev = s.events || [];
+    var last = ev.length ? ev[ev.length - 1].t_ms : 0;
+    var choices = ev.filter(function (e) { return e.type === "choice"; });
+    var lat = choices.map(function (e) { return e.latency_ms; });
+    var chapters = [];
+    ev.forEach(function (e) { if (e.type === "chapter") chapters.push({ name: e.chapter, t: e.t_ms }); });
+    chapters.forEach(function (c, i) { c.dur = (i + 1 < chapters.length ? chapters[i + 1].t : last) - c.t; });
+    var firstChapterT = chapters.length ? chapters[0].t : last;
+    var menuChoices = choices.filter(function (e) { return e.t_ms < firstChapterT; }).length;
+    var idx = {};
+    choices.forEach(function (e) { var k = e.chosen_index + 1 + " of " + e.n_options; idx[k] = (idx[k] || 0) + 1; });
+    return {
+      code: s.session_code, run: s.run_in_browser, started: s.started_iso, ended: !!s.ended,
+      duration: last, n_choices: choices.length, menu_choices: menuChoices,
+      median_latency: median(lat), max_latency: lat.length ? Math.max.apply(null, lat) : null,
+      skips: ev.filter(function (e) { return e.type === "skip"; }).length,
+      lines: ev.filter(function (e) { return e.type === "line"; }).length,
+      last_chapter: chapters.length ? chapters[chapters.length - 1].name : "Menu",
+      chapters: chapters, choices: choices, idx: idx,
+      outcome: dinnerOutcome(s.final_state), final_state: s.final_state || {}
+    };
+  }
+
+  function render() {
+    var out = document.getElementById("out");
+    if (!sessions.length) { out.innerHTML = '<p class="muted">No logs loaded yet.</p>'; return; }
+    var S = sessions.map(summarise).sort(function (a, b) { return (a.code + a.run).localeCompare(b.code + b.run); });
+    var h = "";
+
+    h += "<h2>1. Runs</h2><table><tr><th>Code</th><th class=num>Run</th><th>Finished</th><th class=num>Duration</th>" +
+      "<th class=num>Choices</th><th class=num>Menu choices before playing</th><th class=num>Median time to choose (s)</th>" +
+      "<th class=num>Longest (s)</th><th class=num>Skip clicks</th><th>Last chapter</th><th>Dinner outcome</th></tr>";
+    S.forEach(function (r) {
+      h += "<tr><td>" + esc(r.code) + "</td><td class=num>" + r.run + "</td><td>" + (r.ended ? "yes" : "no") +
+        "</td><td class=num>" + mmss(r.duration) + "</td><td class=num>" + r.n_choices + "</td><td class=num>" + r.menu_choices +
+        "</td><td class=num>" + (r.median_latency == null ? "" : sec(r.median_latency)) + "</td><td class=num>" +
+        (r.max_latency == null ? "" : sec(r.max_latency)) + "</td><td class=num>" + r.skips + "</td><td>" + esc(r.last_chapter) +
+        "</td><td>" + esc(r.outcome) + "</td></tr>";
+    });
+    h += "</table><div class='muted small'>Duration runs from entering the code to the last logged event. Skip clicks = clicks on the scene to jump ahead while no options were shown.</div>";
+
+    // time per chapter
+    var chapterNames = [];
+    S.forEach(function (r) { r.chapters.forEach(function (c) { if (chapterNames.indexOf(c.name) < 0) chapterNames.push(c.name); }); });
+    chapterNames.sort();
+    var maxDur = 1;
+    S.forEach(function (r) { r.chapters.forEach(function (c) { maxDur = Math.max(maxDur, c.dur); }); });
+    h += "<h2>2. Time on each chapter (min:s)</h2><table><tr><th>Chapter</th>";
+    S.forEach(function (r) { h += "<th>" + esc(r.code) + " #" + r.run + "</th>"; });
+    h += "</tr>";
+    chapterNames.forEach(function (name) {
+      h += "<tr><td>" + esc(name) + "</td>";
+      S.forEach(function (r) {
+        var c = r.chapters.filter(function (x) { return x.name === name; })[0];
+        h += "<td>" + (c ? "<span class=bar style='width:" + Math.round(80 * c.dur / maxDur) + "px'></span> " + mmss(c.dur) : "") + "</td>";
+      });
+      h += "</tr>";
+    });
+    h += "</table>";
+
+    // longest deliberations
+    h += "<h2>3. Longest deliberations (top 3 per run)</h2><table><tr><th>Code</th><th>Chapter</th><th class=num>Seconds</th><th>Chosen</th><th>Options shown</th></tr>";
+    S.forEach(function (r) {
+      var shown = {};
+      var ev = sessions.filter(function (s) { return s.session_code === r.code && s.run_in_browser === r.run; })[0].events;
+      var lastShown = null;
+      var pairs = [];
+      ev.forEach(function (e) { if (e.type === "choices_shown") lastShown = e; if (e.type === "choice") pairs.push({ c: e, s: lastShown }); });
+      pairs.sort(function (a, b) { return b.c.latency_ms - a.c.latency_ms; }).slice(0, 3).forEach(function (p) {
+        h += "<tr><td>" + esc(r.code) + " #" + r.run + "</td><td>" + esc(p.c.chapter) + "</td><td class=num>" + sec(p.c.latency_ms) +
+          "</td><td>" + esc(p.c.chosen) + "</td><td class=small>" + esc(p.s ? p.s.options.join(" | ") : "") + "</td></tr>";
+      });
+    });
+    h += "</table>";
+
+    // position of chosen option
+    h += "<h2>4. Which position was chosen</h2><table><tr><th>Code</th><th>Counts by position (e.g. '1 of 3' = first of three options)</th></tr>";
+    S.forEach(function (r) {
+      var keys = Object.keys(r.idx).sort();
+      h += "<tr><td>" + esc(r.code) + " #" + r.run + "</td><td>" + keys.map(function (k) { return esc(k) + ": " + r.idx[k]; }).join(" · ") + "</td></tr>";
+    });
+    h += "</table><div class='muted small'>A strong lean towards one position can mean habit or skimming rather than deliberation. Check it against the think-aloud or observation notes.</div>";
+
+    // path variables
+    h += "<h2>5. Path summary from the game's own variables</h2><table><tr><th>Variable</th>";
+    S.forEach(function (r) { h += "<th>" + esc(r.code) + " #" + r.run + "</th>"; });
+    h += "</tr>";
+    KEY_VARS.forEach(function (k) {
+      var vals = S.map(function (r) { return r.final_state[k]; });
+      var differs = vals.some(function (v) { return JSON.stringify(v) !== JSON.stringify(vals[0]); });
+      h += "<tr" + (differs ? " class=diff" : "") + "><td>" + esc(k) + "</td>";
+      vals.forEach(function (v) { h += "<td>" + esc(v === undefined ? "–" : JSON.stringify(v)) + "</td>"; });
+      h += "</tr>";
+    });
+    h += "</table><div class='muted small'>Highlighted rows differ between runs. A dash means the run never set that variable, usually because the player didn't reach that point or took another branch. Variable names come from the game's source code.</div>";
+
+    // divergence: same prompt, different choices
+    var prompts = {};
+    S.forEach(function (r) {
+      var ev = sessions.filter(function (s) { return s.session_code === r.code && s.run_in_browser === r.run; })[0].events;
+      var lastShown = null;
+      ev.forEach(function (e) {
+        if (e.type === "choices_shown") lastShown = e;
+        if (e.type === "choice" && lastShown) {
+          var key = lastShown.options.slice().sort().join(" | ");
+          prompts[key] = prompts[key] || { chapter: e.chapter, options: lastShown.options, picks: {} };
+          prompts[key].picks[r.code + " #" + r.run] = e.chosen;
+        }
+      });
+    });
+    var shared = Object.keys(prompts).filter(function (k) { return Object.keys(prompts[k].picks).length > 1; });
+    h += "<h2>6. Where runs met the same options and chose differently</h2>";
+    if (S.length < 2) { h += "<p class=muted>Load two or more runs to compare.</p>"; }
+    else {
+      h += "<table><tr><th>Chapter</th><th>Options</th><th>What each run chose</th></tr>";
+      var n = 0;
+      shared.forEach(function (k) {
+        var p = prompts[k];
+        var picks = Object.keys(p.picks).map(function (c) { return p.picks[c]; });
+        if (picks.every(function (x) { return x === picks[0]; })) return;
+        n++;
+        h += "<tr><td>" + esc(p.chapter) + "</td><td class=small>" + esc(p.options.join(" | ")) + "</td><td>" +
+          Object.keys(p.picks).map(function (c) { return "<b>" + esc(c) + ":</b> " + esc(p.picks[c]); }).join("<br>") + "</td></tr>";
+      });
+      h += "</table><div class='muted small'>" + n + " decision points where runs diverged, out of " + shared.length + " that more than one run reached.</div>";
+    }
+    out.innerHTML = h;
+    document.getElementById("csv").disabled = false;
+  }
+
+  function addSessions(list) {
+    list.forEach(function (s) {
+      if (!s || !s.events) return;
+      sessions = sessions.filter(function (x) { return x.session_id !== s.session_id; });
+      sessions.push(s);
+    });
+    render();
+  }
+
+  document.getElementById("files").addEventListener("change", function (e) {
+    var files = Array.prototype.slice.call(e.target.files);
+    var pending = files.length;
+    files.forEach(function (f) {
+      var r = new FileReader();
+      r.onload = function () {
+        try { var d = JSON.parse(r.result); addSessions(Array.isArray(d) ? d : [d]); }
+        catch (err) { alert("Could not read " + f.name + ": " + err.message); }
+      };
+      r.readAsText(f);
+    });
+  });
+  document.getElementById("useLocal").onclick = function () {
+    try { addSessions(JSON.parse(localStorage.getItem("icids2026_cos_logs") || "[]")); }
+    catch (e) { /* nothing stored */ }
+    if (!sessions.length) document.getElementById("out").innerHTML = '<p class="muted">No logs stored in this browser.</p>';
+  };
+  document.getElementById("csv").onclick = function () {
+    var cols = ["code", "run", "ended", "duration_s", "n_choices", "menu_choices", "median_latency_s", "max_latency_s", "skips", "lines", "last_chapter", "dinner_outcome"].concat(KEY_VARS);
+    var rows = [cols.join(",")];
+    sessions.map(summarise).forEach(function (r) {
+      var vals = [r.code, r.run, r.ended, sec(r.duration), r.n_choices, r.menu_choices,
+        r.median_latency == null ? "" : sec(r.median_latency), r.max_latency == null ? "" : sec(r.max_latency),
+        r.skips, r.lines, r.last_chapter, r.outcome].concat(KEY_VARS.map(function (k) { var v = r.final_state[k]; return v === undefined ? "" : JSON.stringify(v); }));
+      rows.push(vals.map(function (v) { v = String(v); return /[",\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; }).join(","));
+    });
+    var a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([rows.join("\n")], { type: "text/csv" }));
+    a.download = "cos_run_summary.csv"; a.click();
+  };
+})();
+</script>
+</body>
+</html>
